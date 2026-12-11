@@ -1,5 +1,6 @@
 #pragma once
 
+#include "nest/liner.h"
 #include "nest/model.h"
 #include "nest/png.h"
 
@@ -121,5 +122,30 @@ std::vector<PlacementView> makePlacementViews(const Dataset& ds,
 
 // Find the trial for a slot+piece pair (nullptr if absent).
 const Trial* findTrial(const Dataset& ds, uint32_t slot, uint32_t piece);
+
+// ---------------------------------------------------------------------------
+// Liner fitting verification (内衬验配) rendering
+// ---------------------------------------------------------------------------
+
+// Draw one hole+liner combo with the measured narrowest overlap (and the
+// exposure marker when the hole pokes out). res may be null (no verdict yet).
+void drawLinerCombo(Canvas& cv, const LinerCorpus& corpus, uint32_t holeIdx,
+                    uint32_t linerIdx, const ComboResult* res, const std::string& tagId,
+                    Camera& cam);
+
+// Annotated crop centered on (cx, cy) — the "点回去查" detail view.
+bool renderLinerDetailPng(const std::string& path, const LinerCorpus& corpus,
+                          uint32_t holeIdx, uint32_t linerIdx, const ComboResult& res,
+                          const std::string& tagId, int w, int h,
+                          double cx, double cy, double scale);
+
+// Contact sheet of the whole liner catalog (5 grades x left/right).
+bool renderLinerCatalogPng(const std::string& path, const LinerCorpus& corpus, int cellPx);
+
+// Grid of the first inspection holes; defect holes are ringed in red.
+// When indices is given, those holes are drawn instead of the first maxCells.
+bool renderLinerHoleGridPng(const std::string& path, const LinerCorpus& corpus,
+                            const std::vector<uint8_t>& defectFlags, int maxCells,
+                            const std::vector<uint32_t>* indices = nullptr);
 
 }  // namespace nest

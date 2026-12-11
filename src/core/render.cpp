@@ -577,4 +577,192 @@ std::string patternToSvg(const Dataset& ds, uint32_t pi,
     return s;
 }
 
+// ---------------------------------------------------------------------------
+// Liner fitting verification rendering
+// ---------------------------------------------------------------------------
+
+namespace {
+
+const Color kLinerFillOk(213, 232, 205);
+const Color kLinerFillBad(246, 214, 210);
+const Color kLinerFillMute(231, 231, 228);
+const Color kLinerStrokeOk(46, 125, 50);
+const Color kLinerStrokeBad(183, 28, 28);
+const Color kHoleStroke(31, 78, 121);
+const Color kDimRed(211, 47, 47);
+
+std::vector<Vec2> linerWorldPoints(const LinerCorpus& corpus, uint32_t holeIdx,
+                                   uint32_t linerIdx) {
+    std::vector<Vec2> w = decodeContour(corpus.liners[linerIdx].outline);
+    const Pose& j = corpus.holes[holeIdx].jitter;
+    for (Vec2& p : w) p = transformPoint(j, p);
+    return w;
+}
+
+}  // namespace
+
+void drawLinerCombo(Canvas& cv, const LinerCorpus& corpus, uint32_t holeIdx,
+                    uint32_t linerIdx, const ComboResult* res, const std::string& tagId,
+                    Camera& cam) {
+    const LinerHole& h = corpus.holes[holeIdx];
+    const Liner& ln = corpus.liners[linerIdx];
+    cam.w = cv.width;
+    cam.h = cv.height;
+    cv.clear(Color(248, 246, 241));
+
+    std::vector<Vec2> lw = linerWorldPoints(corpus, holeIdx, linerIdx);
+    std::vector<Vec2> hw = decodeContour(h.outline);
+    std::vector<Vec2> lp = toPixels(cam, lw);
+    std::vector<Vec2> hp = toPixels(cam, hw);
+
+    bool exposed = res && res->verdict == VERDICT_EXPOSED;
+    bool mismatch = res && res->verdict == VERDICT_GRADE_MISMATCH;
+    Color linerFill = exposed ? kLinerFillBad : mismatch ? kLinerFillMute : kLinerFillOk;
+    Color linerStroke = exposed ? kLinerStrokeBad : kLinerStrokeOk;
+    cv.fillPolygonPx(lp, linerFill, 1.0);
+    cv.strokePolygonPx(lp, true, linerStroke, 2);
+    cv.fillPolygonPx(hp, Color(255, 255, 255), 1.0);
+    cv.strokePolygonPx(hp, true, kHoleStroke, 2);
+
+    if (res && !mismatch) {
+        // Narrowest overlap dimension between the hole edge and the liner edge.
+        Vec2 a = cam.w2p({res->hx, res->hy});
+        Vec2 b = cam.w2p({res->lx, res->ly});
+        cv.linePx(a.x, a.y, b.x, b.y, kDimRed, 2);
+        cv.ringPx(a.x, a.y, 5.0, kDimRed, 2);
+        cv.ringPx(b.x, b.y, 4.0, kDimRed, 1);
+        std::string dl = "MIN " + fmtNum(res->overlap, 3) + " MM";
+        cv.labelPill((a.x + b.x) * 0.5 + 8, (a.y + b.y) * 0.5 - 18, dl,
+                     Color(255, 255, 255), 2, Color(127, 0, 0), 0.85);
+        if (res->hasExposure) {
+            Vec2 e = cam.w2p({res->exposedX, res->exposedY});
+            cv.discPx(e.x, e.y, 6.0, kLinerStrokeBad, 0.9);
+            cv.ringPx(e.x, e.y, 10.0, kLinerStrokeBad, 2);
+            cv.labelPill(e.x + 12, e.y - 8,
+                         "EXPOSED " + fmtNum(res->exposedDepth, 2) + " MM",
+                         Color(255, 255, 255), 2, Color(150, 0, 0), 0.9);
+        }
+    }
+
+    std::string hud = h.id + " G" + std::to_string(h.grade) + "  " + ln.id +
+                      "  " + linerVerdictName(res ? res->verdict : VERDICT_GRADE_MISMATCH);
+    if (res && !mismatch)
+        hud += "  OVL " + fmtNum(res->overlap, 3) + " / REQ " + fmtNum(h.required, 2);
+    cv.labelPill(12, 10, hud, Color(30, 30, 30), 2, Color(255, 255, 255), 0.85);
+    if (!tagId.empty())
+        cv.labelPill(12, 34, tagId + "  SIGNED", Color(255, 255, 255), 2,
+                     Color(0, 90, 40), 0.88);
+    if (exposed)
+        cv.labelPill(12, 34, "REJECT - RETURN TO VENDOR", Color(255, 255, 255), 2,
+                     Color(150, 0, 0), 0.9);
+}
+
+bool renderLinerDetailPng(const std::string& path, const LinerCorpus& corpus,
+                          uint32_t holeIdx, uint32_t linerIdx, const ComboResult& res,
+                          const std::string& tagId, int w, int h,
+                          double cx, double cy, double scale) {
+    if (holeIdx >= corpus.holes.size() || linerIdx >= corpus.liners.size()) return false;
+    Canvas cv(w, h, Color(248, 246, 241));
+    Camera cam;
+    cam.w = w;
+    cam.h = h;
+    if (scale > 0.0) {
+        cam.scale = scale;
+        cam.cx = cx;
+        cam.cy = cy;
+    } else {
+        // Auto-fit the whole combo so the recalled tag shows full context.
+        std::vector<Vec2> lw = linerWorldPoints(corpus, holeIdx, linerIdx);
+        std::vector<Vec2> hw = decodeContour(corpus.holes[holeIdx].outline);
+        double x0 = 1e300, y0 = 1e300, x1 = -1e300, y1 = -1e300;
+        for (const Vec2& p : lw) {
+            x0 = std::min(x0, p.x); x1 = std::max(x1, p.x);
+            y0 = std::min(y0, p.y); y1 = std::max(y1, p.y);
+        }
+        for (const Vec2& p : hw) {
+            x0 = std::min(x0, p.x); x1 = std::max(x1, p.x);
+            y0 = std::min(y0, p.y); y1 = std::max(y1, p.y);
+        }
+        cam.fitRect(x0, y0, x1, y1, 60.0);
+    }
+    drawLinerCombo(cv, corpus, holeIdx, linerIdx, &res, tagId, cam);
+    return writePng(path, cv);
+}
+
+bool renderLinerCatalogPng(const std::string& path, const LinerCorpus& corpus, int cellPx) {
+    int cols = static_cast<int>(LINER_GRADE_COUNT);
+    int rows = 2;
+    Canvas cv(cols * cellPx, rows * (cellPx + 26), Color(248, 246, 241));
+    for (const Liner& ln : corpus.liners) {
+        int col = static_cast<int>(ln.grade) - 1;
+        int row = ln.side == SIDE_L ? 0 : 1;
+        std::vector<Vec2> pts = decodeContour(ln.outline);
+        Camera cam;
+        cam.w = cellPx;
+        cam.h = cellPx;
+        double x0 = 1e300, y0 = 1e300, x1 = -1e300, y1 = -1e300;
+        for (const Vec2& p : pts) {
+            x0 = std::min(x0, p.x); x1 = std::max(x1, p.x);
+            y0 = std::min(y0, p.y); y1 = std::max(y1, p.y);
+        }
+        cam.fitRect(x0, y0, x1, y1, 16.0);
+        // Translate the cell-local camera into the sheet.
+        Camera cellCam = cam;
+        std::vector<Vec2> px;
+        px.reserve(pts.size());
+        for (const Vec2& p : pts) {
+            Vec2 q = cellCam.w2p(p);
+            px.push_back({q.x + col * cellPx, q.y + row * (cellPx + 26)});
+        }
+        cv.fillPolygonPx(px, ln.side == SIDE_L ? Color(222, 235, 247) : Color(235, 226, 240), 1.0);
+        cv.strokePolygonPx(px, true, Color(31, 78, 121), 2);
+        std::string lab = ln.id + "  G" + std::to_string(ln.grade) +
+                          (ln.side == SIDE_L ? " LEFT" : " RIGHT");
+        cv.labelPill(col * cellPx + 8, row * (cellPx + 26) + cellPx + 6, lab,
+                     Color(30, 30, 30), 2, Color(255, 255, 255), 0.85);
+    }
+    return writePng(path, cv);
+}
+
+bool renderLinerHoleGridPng(const std::string& path, const LinerCorpus& corpus,
+                            const std::vector<uint8_t>& defectFlags, int maxCells,
+                            const std::vector<uint32_t>* indices) {
+    int cols = 8;
+    int cellPx = 170;
+    int count = indices ? std::min<int>(maxCells, static_cast<int>(indices->size()))
+                        : std::min<int>(maxCells, static_cast<int>(corpus.holes.size()));
+    int rows = (count + cols - 1) / cols;
+    Canvas cv(cols * cellPx, rows * (cellPx + 18), Color(248, 246, 241));
+    for (int i = 0; i < count; ++i) {
+        uint32_t hi = indices ? (*indices)[i] : static_cast<uint32_t>(i);
+        if (hi >= corpus.holes.size()) continue;
+        const LinerHole& h = corpus.holes[hi];
+        int col = i % cols, row = i / cols;
+        std::vector<Vec2> pts = decodeContour(h.outline);
+        Camera cam;
+        cam.w = cellPx;
+        cam.h = cellPx;
+        double x0 = 1e300, y0 = 1e300, x1 = -1e300, y1 = -1e300;
+        for (const Vec2& p : pts) {
+            x0 = std::min(x0, p.x); x1 = std::max(x1, p.x);
+            y0 = std::min(y0, p.y); y1 = std::max(y1, p.y);
+        }
+        cam.fitRect(x0, y0, x1, y1, 12.0);
+        bool defect = hi < defectFlags.size() && defectFlags[hi];
+        std::vector<Vec2> px;
+        px.reserve(pts.size());
+        for (const Vec2& p : pts) {
+            Vec2 q = cam.w2p(p);
+            px.push_back({q.x + col * cellPx, q.y + row * (cellPx + 18)});
+        }
+        cv.fillPolygonPx(px, Color(255, 255, 255), 1.0);
+        cv.strokePolygonPx(px, true, defect ? kLinerStrokeBad : kHoleStroke, defect ? 3 : 1);
+        cv.labelPill(col * cellPx + 6, row * (cellPx + 18) + cellPx + 3,
+                     h.id + " G" + std::to_string(h.grade),
+                     defect ? Color(150, 0, 0) : Color(40, 40, 40), 1,
+                     Color(255, 255, 255), 0.8);
+    }
+    return writePng(path, cv);
+}
+
 }  // namespace nest

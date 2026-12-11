@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace nest {
@@ -43,6 +44,17 @@ struct Viewer {
     int pi = 0;
     int focusSlot = -1;
     bool showOverlays = true;
+
+    // Liner inspection mode (内衬验配)
+    const LinerCorpus* lcorpus = nullptr;
+    const std::vector<ComboResult>* lresults = nullptr;
+    const std::vector<LinerTag>* ltags = nullptr;
+    std::vector<const ComboResult*> lbyId;                 // combo id -> result
+    std::vector<int> ltagByHole;                           // hole -> tag index, -1 none
+    std::vector<std::pair<uint32_t, uint32_t>> ldefects;   // (hole, failing liner)
+    bool linerMode = false;
+    int lHole = 0;
+    int lLiner = 0;
 
     bool dragging = false;
     int lastX = 0, lastY = 0;
@@ -78,8 +90,28 @@ void rebuildImage(Viewer& v) {
 void renderFrame(Viewer& v) {
     v.cam.w = v.W;
     v.cam.h = v.H;
-    drawPattern(v.canvas, *v.ds, static_cast<uint32_t>(v.pi), v.cam, v.style,
-                v.showOverlays ? v.views : nullptr, v.focusSlot);
+    if (v.linerMode) {
+        size_t id = static_cast<size_t>(v.lHole) * LINER_CATALOG_SIZE + v.lLiner;
+        const ComboResult* res = id < v.lbyId.size() ? v.lbyId[id] : nullptr;
+        std::string tag;
+        if (v.ltags && v.lHole < static_cast<int>(v.ltagByHole.size())) {
+            int ti = v.ltagByHole[v.lHole];
+            if (ti >= 0 && static_cast<int>((*v.ltags)[ti].liner) == v.lLiner)
+                tag = (*v.ltags)[ti].tagId;
+        }
+        drawLinerCombo(v.canvas, *v.lcorpus, static_cast<uint32_t>(v.lHole),
+                       static_cast<uint32_t>(v.lLiner), res, tag, v.cam);
+        char hint[192];
+        std::snprintf(hint, sizeof(hint),
+                      "LINER %d/%zu  n/p hole  [/] liner  d reject  f fit  s png  "
+                      "l patterns  q quit",
+                      v.lHole + 1, v.lcorpus->holes.size());
+        v.canvas.labelPill(12, v.H - 30, hint, Color(30, 30, 30), 1,
+                           Color(255, 255, 255), 0.8);
+    } else {
+        drawPattern(v.canvas, *v.ds, static_cast<uint32_t>(v.pi), v.cam, v.style,
+                    v.showOverlays ? v.views : nullptr, v.focusSlot);
+    }
     const std::vector<uint8_t>& rgb = v.canvas.rgb;
     size_t n = static_cast<size_t>(v.W) * v.H;
     for (size_t i = 0; i < n; ++i) {
@@ -89,6 +121,53 @@ void renderFrame(Viewer& v) {
     }
     XPutImage(v.dpy, v.win, v.gc, v.xi, 0, 0, 0, 0, v.W, v.H);
     XFlush(v.dpy);
+}
+
+void fitLinerComboCamera(Viewer& v) {
+    const LinerHole& h = v.lcorpus->holes[v.lHole];
+    std::vector<Vec2> lw = decodeContour(v.lcorpus->liners[v.lLiner].outline);
+    for (Vec2& p : lw) p = transformPoint(h.jitter, p);
+    std::vector<Vec2> hw = decodeContour(h.outline);
+    double x0 = 1e300, y0 = 1e300, x1 = -1e300, y1 = -1e300;
+    for (const Vec2& p : lw) {
+        x0 = std::min(x0, p.x); x1 = std::max(x1, p.x);
+        y0 = std::min(y0, p.y); y1 = std::max(y1, p.y);
+    }
+    for (const Vec2& p : hw) {
+        x0 = std::min(x0, p.x); x1 = std::max(x1, p.x);
+        y0 = std::min(y0, p.y); y1 = std::max(y1, p.y);
+    }
+    v.cam.w = v.W;
+    v.cam.h = v.H;
+    v.cam.fitRect(x0, y0, x1, y1, 60.0);
+}
+
+void cycleLinerHole(Viewer& v, int dir) {
+    int n = static_cast<int>(v.lcorpus->holes.size());
+    if (n == 0) return;
+    v.lHole = ((v.lHole + dir) % n + n) % n;
+    const LinerHole& h = v.lcorpus->holes[v.lHole];
+    v.lLiner = static_cast<int>((h.grade - 1) * 2 + h.plannedSide);
+    fitLinerComboCamera(v);
+}
+
+void cycleLinerLiner(Viewer& v, int dir) {
+    int n = static_cast<int>(LINER_CATALOG_SIZE);
+    v.lLiner = ((v.lLiner + dir) % n + n) % n;
+    fitLinerComboCamera(v);
+}
+
+void jumpLinerDefect(Viewer& v, int dir) {
+    int n = static_cast<int>(v.ldefects.size());
+    if (n == 0) return;
+    int cur = -1;
+    for (int i = 0; i < n; ++i) {
+        if (static_cast<int>(v.ldefects[i].first) == v.lHole) { cur = i; break; }
+    }
+    int ni = cur < 0 ? (dir > 0 ? 0 : n - 1) : (cur + dir + n) % n;
+    v.lHole = static_cast<int>(v.ldefects[ni].first);
+    v.lLiner = static_cast<int>(v.ldefects[ni].second);
+    fitLinerComboCamera(v);
 }
 
 void focusOnSlot(Viewer& v, uint32_t slotId) {
@@ -139,8 +218,14 @@ void takeSnapshot(Viewer& v) {
     std::error_code ec;
     std::filesystem::create_directories(v.snapDir, ec);
     char path[300];
-    std::snprintf(path, sizeof(path), "%s/snapshot_R%02d_S%d.png",
-                  v.snapDir.c_str(), v.pi + 1, v.focusSlot);
+    if (v.linerMode) {
+        std::snprintf(path, sizeof(path), "%s/liner_snap_%s_%s.png", v.snapDir.c_str(),
+                      v.lcorpus->holes[v.lHole].id.c_str(),
+                      v.lcorpus->liners[v.lLiner].id.c_str());
+    } else {
+        std::snprintf(path, sizeof(path), "%s/snapshot_R%02d_S%d.png",
+                      v.snapDir.c_str(), v.pi + 1, v.focusSlot);
+    }
     if (writePng(path, v.canvas)) {
         std::printf("nestview: snapshot -> %s\n", path);
         std::fflush(stdout);
@@ -154,7 +239,8 @@ void takeSnapshot(Viewer& v) {
 int runX11Viewer(const Dataset& ds,
                  const std::vector<PlacementView>& overlays,
                  int initialPattern,
-                 int initialFocusSlot) {
+                 int initialFocusSlot,
+                 const LinerViewData* liner) {
     Display* dpy = XOpenDisplay(nullptr);
     if (!dpy) {
         const char* disp = std::getenv("DISPLAY");
@@ -177,6 +263,36 @@ int runX11Viewer(const Dataset& ds,
     v.cam.h = v.H;
     selectPattern(v, initialPattern);
     if (initialFocusSlot >= 0) focusOnSlot(v, static_cast<uint32_t>(initialFocusSlot));
+
+    if (liner && liner->corpus && liner->results) {
+        v.lcorpus = liner->corpus;
+        v.lresults = liner->results;
+        v.ltags = liner->tags;
+        v.lbyId.assign(v.lresults->size(), nullptr);
+        for (const ComboResult& r : *v.lresults) {
+            if (r.id < v.lbyId.size()) v.lbyId[r.id] = &r;
+        }
+        if (v.ltags) {
+            v.ltagByHole.assign(v.lcorpus->holes.size(), -1);
+            for (size_t i = 0; i < v.ltags->size(); ++i) {
+                uint32_t h = (*v.ltags)[i].hole;
+                if (h < v.ltagByHole.size()) v.ltagByHole[h] = static_cast<int>(i);
+            }
+        }
+        for (const ComboResult& r : *v.lresults) {
+            if (r.verdict == VERDICT_EXPOSED) v.ldefects.push_back({r.hole, r.liner});
+        }
+        int nh = static_cast<int>(v.lcorpus->holes.size());
+        v.lHole = std::min(std::max(0, liner->initialHole), std::max(0, nh - 1));
+        if (nh > 0) {
+            const LinerHole& h = v.lcorpus->holes[v.lHole];
+            v.lLiner = static_cast<int>((h.grade - 1) * 2 + h.plannedSide);
+        }
+        if (liner->startInLinerMode && nh > 0) {
+            v.linerMode = true;
+            fitLinerComboCamera(v);
+        }
+    }
 
     v.win = XCreateSimpleWindow(dpy, RootWindow(dpy, v.screen), 120, 80,
                                 v.W, v.H, 0,
@@ -228,6 +344,69 @@ int runX11Viewer(const Dataset& ds,
 
             case KeyPress: {
                 KeySym ks = XLookupKeysym(&ev.xkey, 0);
+                if (v.linerMode) {
+                    switch (ks) {
+                        case XK_q:
+                        case XK_Escape:
+                            running = false;
+                            break;
+                        case XK_l:
+                        case XK_L:
+                            v.linerMode = false;
+                            selectPattern(v, v.pi);
+                            renderFrame(v);
+                            break;
+                        case XK_n:
+                        case XK_N:
+                        case XK_Right:
+                        case XK_space:
+                            cycleLinerHole(v, +1);
+                            renderFrame(v);
+                            break;
+                        case XK_p:
+                        case XK_P:
+                        case XK_Left:
+                            cycleLinerHole(v, -1);
+                            renderFrame(v);
+                            break;
+                        case XK_bracketright:
+                            cycleLinerLiner(v, +1);
+                            renderFrame(v);
+                            break;
+                        case XK_bracketleft:
+                            cycleLinerLiner(v, -1);
+                            renderFrame(v);
+                            break;
+                        case XK_d:
+                        case XK_D:
+                            jumpLinerDefect(v, +1);
+                            renderFrame(v);
+                            break;
+                        case XK_f:
+                        case XK_F:
+                            fitLinerComboCamera(v);
+                            renderFrame(v);
+                            break;
+                        case XK_s:
+                        case XK_S:
+                            takeSnapshot(v);
+                            break;
+                        case XK_plus:
+                        case XK_equal:
+                        case XK_KP_Add:
+                            v.cam.zoomAt(v.W * 0.5, v.H * 0.5, 1.25);
+                            renderFrame(v);
+                            break;
+                        case XK_minus:
+                        case XK_KP_Subtract:
+                            v.cam.zoomAt(v.W * 0.5, v.H * 0.5, 1.0 / 1.25);
+                            renderFrame(v);
+                            break;
+                        default:
+                            break;
+                    }
+                    break;
+                }
                 switch (ks) {
                     case XK_q:
                     case XK_Escape:
@@ -266,6 +445,14 @@ int runX11Viewer(const Dataset& ds,
                     case XK_G:
                         v.style.drawGrid = !v.style.drawGrid;
                         renderFrame(v);
+                        break;
+                    case XK_l:
+                    case XK_L:
+                        if (v.lcorpus) {
+                            v.linerMode = true;
+                            fitLinerComboCamera(v);
+                            renderFrame(v);
+                        }
                         break;
                     case XK_s:
                     case XK_S:

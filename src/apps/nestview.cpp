@@ -251,6 +251,129 @@ int runSvg(const std::string& dataDir, const std::string& resultsPath,
     return 0;
 }
 
+// ---------------------------------------------------------------------------
+// Liner fitting verification (内衬验配) offscreen gallery
+// ---------------------------------------------------------------------------
+
+int runLinerSelftest(const std::string& dataDir, const std::string& outDir,
+                     const std::string& resultsPath, const std::string& tagsPath) {
+    std::filesystem::create_directories(outDir);
+    LinerCorpus corpus = loadLinerCorpus(dataDir);
+
+    std::vector<ComboResult> results;
+    if (!resultsPath.empty() && std::filesystem::exists(resultsPath)) {
+        std::cout << "nestview: loading liner results from " << resultsPath << "\n";
+        results = readLinerResultsJson(resultsPath);
+    } else {
+        std::cout << "nestview: no liner results file; running native batch in-process\n";
+        results = runLinerBatch(corpus, "native", 4).results;
+    }
+    std::vector<LinerTag> tags;
+    if (!tagsPath.empty() && std::filesystem::exists(tagsPath)) {
+        tags = readLinerTagsJson(tagsPath);
+    } else {
+        tags = issueLinerTags(corpus, results);
+    }
+    std::vector<uint32_t> intercepted = interceptedHoles(corpus, results);
+    std::vector<uint8_t> defectFlags(corpus.holes.size(), 0);
+    for (uint32_t h : intercepted) defectFlags[h] = 1;
+
+    std::vector<const ComboResult*> byId(results.size(), nullptr);
+    for (const ComboResult& r : results) {
+        if (r.id < byId.size()) byId[r.id] = &r;
+    }
+
+    int failures = 0;
+    int written = 0;
+
+    if (renderLinerCatalogPng(outDir + "/liner_catalog.png", corpus, 300)) ++written;
+    else { std::cerr << "nestview: liner_catalog.png failed\n"; ++failures; }
+    if (renderLinerHoleGridPng(outDir + "/liner_holes.png", corpus, defectFlags, 64)) ++written;
+    else { std::cerr << "nestview: liner_holes.png failed\n"; ++failures; }
+    if (!intercepted.empty()) {
+        std::vector<uint32_t> defectIdx(intercepted.begin(), intercepted.end());
+        if (renderLinerHoleGridPng(outDir + "/liner_holes_defects.png", corpus,
+                                   defectFlags, 64, &defectIdx)) ++written;
+        else { std::cerr << "nestview: liner_holes_defects.png failed\n"; ++failures; }
+    }
+
+    // 露底拦截: one tight evidence crop per exposed combo (逐件拦下退回).
+    std::vector<std::string> rejectFiles;
+    for (const ComboResult& r : results) {
+        if (r.verdict != VERDICT_EXPOSED) continue;
+        std::string name = "liner_reject_" + corpus.holes[r.hole].id + "_" +
+                           corpus.liners[r.liner].id + ".png";
+        double fx = r.hasExposure ? r.exposedX : r.hx;
+        double fy = r.hasExposure ? r.exposedY : r.hy;
+        if (renderLinerDetailPng(outDir + "/" + name, corpus, r.hole, r.liner, r, "",
+                                 1100, 1100, fx, fy, 24.0)) {
+            ++written;
+            rejectFiles.push_back(name);
+        } else {
+            std::cerr << "nestview: " << name << " failed\n";
+            ++failures;
+        }
+    }
+
+    // 装配签抽检: evenly spaced signed tags recalled with the narrowest overlap.
+    std::vector<std::string> tagFiles;
+    const int kTagSamples = 24;
+    for (int k = 0; k < kTagSamples && !tags.empty(); ++k) {
+        const LinerTag& t = tags[tags.size() * static_cast<size_t>(k) / kTagSamples];
+        uint32_t cid = t.hole * LINER_CATALOG_SIZE + t.liner;
+        const ComboResult* res = cid < byId.size() ? byId[cid] : nullptr;
+        if (!res) {
+            std::cerr << "nestview: tag " << t.tagId << " combo missing\n";
+            ++failures;
+            continue;
+        }
+        std::string name = "liner_tag_" + t.tagId + ".png";
+        if (renderLinerDetailPng(outDir + "/" + name, corpus, t.hole, t.liner, *res,
+                                 t.tagId, 1100, 1100, 0.0, 0.0, 0.0)) {
+            ++written;
+            tagFiles.push_back(name);
+        } else {
+            std::cerr << "nestview: " << name << " failed\n";
+            ++failures;
+        }
+    }
+
+    std::string indexPath = outDir + "/index.html";
+    std::ofstream html(indexPath, std::ios::binary);
+    if (html) {
+        html << "<!doctype html><html lang='zh'><head><meta charset='utf-8'>"
+                "<title>内衬验配</title><style>body{font-family:sans-serif;"
+                "background:#f4f2ec;margin:24px}img{max-width:100%;border:1px solid #bbb;"
+                "margin:8px 0;display:block}h2{margin-top:32px}</style></head><body>"
+                "<h1>RingNest 内衬验配 — 衬片目录 / 镂空孔 / 装配签</h1>"
+             << "<p>镂空孔 " << corpus.holes.size() << " 件，衬片 " << corpus.liners.size()
+             << " 片（五档孔径 × 左右对衬），搭配 " << results.size() << " 组；"
+             << "装配签 " << tags.size() << " 张，露底拦截 " << intercepted.size()
+             << " 件（逐件退回）。</p>"
+                "<h2>衬片目录</h2><img src='liner_catalog.png'>"
+                "<h2>镂空孔抽检（红框 = 露底拦截）</h2><img src='liner_holes.png'>";
+        if (!intercepted.empty())
+            html << "<h2>露底缺陷孔（毛刺，逐件退回）</h2><img src='liner_holes_defects.png'>";
+        html << "<h2>露底拦截 — 逐件退回（" << rejectFiles.size() << " 件）</h2>\n";
+        for (const std::string& f : rejectFiles) html << "<img src='" << f << "'>\n";
+        html << "<h2>装配签抽检 — 点回去查最窄搭边（" << tagFiles.size() << " 件）</h2>\n";
+        for (const std::string& f : tagFiles) html << "<img src='" << f << "'>\n";
+        html << "</body></html>\n";
+        html.close();
+        if (!html) {
+            std::cerr << "nestview: failed writing " << indexPath << "\n";
+            ++failures;
+        }
+    } else {
+        std::cerr << "nestview: failed writing " << indexPath << "\n";
+        ++failures;
+    }
+
+    std::cout << "nestview: liner selftest wrote " << written << " PNGs + index.html to "
+              << outDir << (failures ? " with FAILURES" : " OK") << "\n";
+    return failures ? 1 : 0;
+}
+
 void printHelp() {
     std::cout
         << "nestview - native zoomable ring-pattern nesting window\n"
@@ -260,8 +383,16 @@ void printHelp() {
         << "  nestview [--data data] [--results reports/native_results.json]\n"
         << "           [--pattern R01] [--focus-slot N]\n"
         << "\n"
+        << "Liner fitting inspection (内衬验配; 'l' toggles liner mode, n/p hole,\n"
+        << "[/] liner, d next reject):\n"
+        << "  nestview --liner [--data data] [--liner-hole H00614]\n"
+        << "           [--liner-results reports/liner_results.json]\n"
+        << "           [--liner-tags reports/liner_tags.json]\n"
+        << "\n"
         << "Offscreen verification (no display):\n"
         << "  nestview --selftest --data DIR --outdir DIR [--results JSON]\n"
+        << "  nestview --liner-selftest --data DIR --outdir DIR\n"
+        << "           [--liner-results JSON] [--liner-tags JSON]\n"
         << "  nestview --shot R07 --out x.png [--slot N] [--w 1600] [--h 1200]\n"
         << "           [--scale 22] [--data DIR] [--results JSON]\n"
         << "  nestview --svg R01 --out x.svg [--slot N] [--data DIR] [--results JSON]\n";
@@ -275,10 +406,14 @@ int main(int argc, char** argv) {
     std::string outDir;
     std::string patternArg = "R01";
     std::string outPath;
+    std::string linerResultsPath = "reports/liner_results.json";
+    std::string linerTagsPath = "reports/liner_tags.json";
+    std::string linerHoleArg;
     int slotId = -1;
     int W = 1600, H = 1200;
     double scale = 0.0;
     bool selftest = false, shot = false, svg = false;
+    bool linerMode = false, linerSelftest = false;
     bool resultsExplicit = false;
 
     for (int i = 1; i < argc; ++i) {
@@ -306,6 +441,11 @@ int main(int argc, char** argv) {
         else if (a == "--h" || a == "--height") H = std::stoi(need(a.c_str()));
         else if (a == "--scale") scale = std::stod(need("--scale"));
         else if (a == "--selftest") selftest = true;
+        else if (a == "--liner") linerMode = true;
+        else if (a == "--liner-selftest") linerSelftest = true;
+        else if (a == "--liner-results") linerResultsPath = need("--liner-results");
+        else if (a == "--liner-tags") linerTagsPath = need("--liner-tags");
+        else if (a == "--liner-hole") linerHoleArg = need("--liner-hole");
         else {
             std::cerr << "nestview: unknown argument " << a << "\n";
             printHelp();
@@ -317,6 +457,11 @@ int main(int argc, char** argv) {
         if (selftest) {
             std::string rp = resultsExplicit ? resultsPath : std::string();
             return runSelftest(dataDir, outDir.empty() ? "reports/views" : outDir, rp);
+        }
+        if (linerSelftest) {
+            return runLinerSelftest(dataDir,
+                                    outDir.empty() ? "reports/liner_views" : outDir,
+                                    linerResultsPath, linerTagsPath);
         }
         if (shot) return runShot(dataDir, resultsPath, patternArg, slotId, outPath, W, H, scale);
         if (svg) return runSvg(dataDir, resultsPath, patternArg, slotId, outPath);
@@ -333,9 +478,47 @@ int main(int argc, char** argv) {
             views = makePlacementViews(ds, solveInProcess(ds));
         }
         uint32_t pi = resolvePattern(ds, patternArg);
+
+        LinerCorpus linerCorpus;
+        std::vector<ComboResult> linerResults;
+        std::vector<LinerTag> linerTags;
+        LinerViewData linerData;
+        if (linerMode) {
+            linerCorpus = loadLinerCorpus(dataDir);
+            if (std::filesystem::exists(linerResultsPath)) {
+                std::cout << "nestview: loading liner results from "
+                          << linerResultsPath << "\n";
+                linerResults = readLinerResultsJson(linerResultsPath);
+            } else {
+                std::cout << "nestview: no " << linerResultsPath
+                          << " found; running native liner batch in-process\n";
+                linerResults = runLinerBatch(linerCorpus, "native", 4).results;
+            }
+            if (std::filesystem::exists(linerTagsPath)) {
+                linerTags = readLinerTagsJson(linerTagsPath);
+            } else {
+                linerTags = issueLinerTags(linerCorpus, linerResults);
+            }
+            if (!linerHoleArg.empty()) {
+                std::string s = linerHoleArg;
+                if (s[0] == 'H' || s[0] == 'h') s = s.substr(1);
+                int n = std::stoi(s);
+                if (n < 1 || static_cast<size_t>(n) > linerCorpus.holes.size())
+                    throw std::runtime_error("liner hole out of range: " + linerHoleArg);
+                linerData.initialHole = n - 1;
+            }
+            linerData.corpus = &linerCorpus;
+            linerData.results = &linerResults;
+            linerData.tags = &linerTags;
+            linerData.startInLinerMode = true;
+            std::cout << "nestview: liner mode — " << linerCorpus.holes.size()
+                      << " holes, " << linerResults.size() << " combos, "
+                      << linerTags.size() << " tags\n";
+        }
         std::cout << "nestview: opening window for " << ds.patterns[pi].id
                   << " with " << views.size() << " placements\n";
-        return runX11Viewer(ds, views, static_cast<int>(pi), slotId);
+        return runX11Viewer(ds, views, static_cast<int>(pi), slotId,
+                            linerMode ? &linerData : nullptr);
     } catch (const std::exception& e) {
         std::cerr << "nestview: error: " << e.what() << "\n";
         return 1;

@@ -95,6 +95,7 @@ void writePreviewSvg(const Pattern& p, const std::string& path) {
 
 int main(int argc, char** argv) {
     GenOptions opt;
+    LinerGenOptions linerOpt;
     std::string dir = "data";
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -107,8 +108,11 @@ int main(int argc, char** argv) {
         else if (a == "--patterns") opt.patternCount = static_cast<uint32_t>(std::stoul(next("--patterns")));
         else if (a == "--slots") opt.slotCount = static_cast<uint32_t>(std::stoul(next("--slots")));
         else if (a == "--seed") opt.seed = std::stoull(next("--seed"));
+        else if (a == "--liner-holes") linerOpt.holeCount = static_cast<uint32_t>(std::stoul(next("--liner-holes")));
+        else if (a == "--liner-defects") linerOpt.defectCount = static_cast<uint32_t>(std::stoul(next("--liner-defects")));
         else if (a == "-h" || a == "--help") {
-            std::cout << "ringgen --dir DIR [--edge-total N] [--patterns 30] [--slots 250] [--seed S]\n";
+            std::cout << "ringgen --dir DIR [--edge-total N] [--patterns 30] [--slots 250] [--seed S]\n"
+                         "          [--liner-holes 8000] [--liner-defects 8]\n";
             return 0;
         } else {
             std::cerr << "ringgen: unknown argument " << a << "\n";
@@ -123,6 +127,14 @@ int main(int argc, char** argv) {
               << opt.edgeTotal << " edges, " << opt.slotCount << " slots...\n";
     Dataset ds = generateDataset(opt);
     saveDataset(dir, ds);
+
+    std::cout << "ringgen: generating liner corpus (" << linerOpt.holeCount << " holes, "
+              << linerOpt.defectCount << " defects)...\n";
+    std::vector<LinerDefect> defects;
+    LinerCorpus corpus = generateLinerCorpus(linerOpt, defects);
+    saveLinerCorpus(dir, corpus);
+    uint64_t linerHoleEdges = 0;
+    for (const LinerHole& h : corpus.holes) linerHoleEdges += h.outline.pointCount();
 
     JsonWriter j;
     j.beginObject();
@@ -185,8 +197,54 @@ int main(int argc, char** argv) {
     idx += "</div>";
     writeTextFile(dir + "/preview/index.html", idx);
 
+    // Liner corpus manifest: totals for the acceptance gates plus the defect
+    // plan (which combos must come back 露底). The verifier never reads this;
+    // it re-derives every verdict from the geometry.
+    {
+        JsonWriter lj;
+        lj.beginObject();
+        lj.key("format").string("nest-liner-corpus/1");
+        lj.key("seed").integer(static_cast<int64_t>(linerOpt.seed));
+        lj.key("options").beginObject();
+        lj.key("hole_count").integer(linerOpt.holeCount);
+        lj.key("defect_count").integer(linerOpt.defectCount);
+        lj.key("grades").integer(LINER_GRADE_COUNT);
+        lj.endObject();
+        lj.key("totals").beginObject();
+        lj.key("liners").integer(static_cast<int64_t>(corpus.liners.size()));
+        lj.key("holes").integer(static_cast<int64_t>(corpus.holes.size()));
+        lj.key("combos").integer(static_cast<int64_t>(corpus.comboCount()));
+        lj.key("hole_edges").integer(static_cast<int64_t>(linerHoleEdges));
+        lj.endObject();
+        lj.key("liners").beginArray();
+        for (const Liner& ln : corpus.liners)
+            lj.beginObject().key("id").string(ln.id).key("grade").integer(ln.grade)
+             .key("side").string(ln.side == SIDE_L ? "L" : "R")
+             .key("points").integer(ln.outline.pointCount()).endObject();
+        lj.endArray();
+        lj.key("defects").beginArray();
+        for (const LinerDefect& df : defects) {
+            const LinerHole& h = corpus.holes[df.holeIndex];
+            lj.beginObject();
+            lj.key("hole").integer(df.holeIndex);
+            lj.key("hole_id").string(h.id);
+            lj.key("grade").integer(h.grade);
+            lj.key("side").string(df.side == SIDE_L ? "L" : "R");
+            lj.key("liner").integer(df.linerIndex);
+            lj.key("liner_id").string(corpus.liners[df.linerIndex].id);
+            lj.key("combo").integer(df.comboId);
+            lj.key("burr_azimuth_deg").number(df.burrAzimuthDeg, 1);
+            lj.endObject();
+        }
+        lj.endArray();
+        lj.endObject();
+        writeTextFile(dir + "/liner_manifest.json", lj.take());
+    }
+
     std::cout << "ringgen: wrote " << dir << " (edges=" << ds.edgeTotal()
               << ", slots=" << ds.slots.size() << ", trials=" << ds.trials.size()
-              << ", previews=" << ds.patterns.size() << ")\n";
+              << ", previews=" << ds.patterns.size()
+              << ", linerHoles=" << corpus.holes.size()
+              << ", linerCombos=" << corpus.comboCount() << ")\n";
     return 0;
 }

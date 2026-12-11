@@ -1,5 +1,6 @@
 #pragma once
 
+#include "nest/liner.h"
 #include "nest/model.h"
 #include <cstdint>
 #include <fstream>
@@ -12,9 +13,13 @@ namespace nest {
 //   <dir>/ring30.rng   30 ring patterns with dense polylines
 //   <dir>/catalog.pie  20 small cut pieces with IDs
 //   <dir>/trials.trl   250 slots + 5000 local placement trials
+//   <dir>/liners.lnr   10 catalog liners (5 aperture grades x left/right)
+//   <dir>/liner_jobs.ljb  inspection holes for the liner fitting flow
 const char* const RING_MAGIC = "NESTRNG1";
 const char* const PIECE_MAGIC = "NESTPIE1";
 const char* const TRIAL_MAGIC = "NESTTRL1";
+const char* const LINER_MAGIC = "NESTLNR1";
+const char* const LINER_JOB_MAGIC = "NESTLJB1";
 const uint32_t FORMAT_VERSION = 1;
 
 class BinWriter {
@@ -66,6 +71,16 @@ void readTrialFile(const std::string& path,
 // Load all three files from a dataset directory.
 Dataset loadDataset(const std::string& dir);
 void saveDataset(const std::string& dir, const Dataset& ds);
+
+void writeLinerFile(const std::string& path, const std::vector<Liner>& liners);
+std::vector<Liner> readLinerFile(const std::string& path);
+
+void writeLinerJobsFile(const std::string& path, const std::vector<LinerHole>& holes);
+std::vector<LinerHole> readLinerJobsFile(const std::string& path);
+
+// Load both liner files from a dataset directory.
+LinerCorpus loadLinerCorpus(const std::string& dir);
+void saveLinerCorpus(const std::string& dir, const LinerCorpus& corpus);
 
 // Directory helpers (default dataset location).
 std::string dataPath(const std::string& dir, const std::string& name);

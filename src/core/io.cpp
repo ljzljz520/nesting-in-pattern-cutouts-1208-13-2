@@ -220,4 +220,99 @@ void saveDataset(const std::string& dir, const Dataset& ds) {
     writeTrialFile(dataPath(dir, "trials.trl"), ds.slots, ds.trials);
 }
 
+void writeLinerFile(const std::string& path, const std::vector<Liner>& liners) {
+    BinWriter w(path);
+    w.magic(LINER_MAGIC);
+    w.u32(FORMAT_VERSION);
+    w.u32(static_cast<uint32_t>(liners.size()));
+    for (const Liner& ln : liners) {
+        w.fixedString(ln.id, 16);
+        w.u32(ln.grade);
+        w.u32(ln.side);
+        w.u32(static_cast<uint32_t>(ln.outline.q.size() / 2));
+        w.bytes(ln.outline.q.data(), ln.outline.q.size() * sizeof(int32_t));
+    }
+}
+
+std::vector<Liner> readLinerFile(const std::string& path) {
+    BinReader r(path);
+    if (!r.ok() || !r.checkMagic(LINER_MAGIC)) throw std::runtime_error("bad liner file: " + path);
+    uint32_t ver = r.u32();
+    if (ver != FORMAT_VERSION) throw std::runtime_error("unsupported liner version");
+    uint32_t n = r.u32();
+    std::vector<Liner> liners(n);
+    for (uint32_t i = 0; i < n; ++i) {
+        Liner& ln = liners[i];
+        ln.index = i;
+        ln.id = r.fixedString(16);
+        ln.grade = r.u32();
+        ln.side = r.u32();
+        uint32_t npts = r.u32();
+        ln.outline.role = ROLE_HOLE;
+        ln.outline.label = "liner";
+        ln.outline.q.resize(static_cast<size_t>(npts) * 2);
+        if (npts) r.bytes(ln.outline.q.data(), ln.outline.q.size() * sizeof(int32_t));
+    }
+    return liners;
+}
+
+void writeLinerJobsFile(const std::string& path, const std::vector<LinerHole>& holes) {
+    BinWriter w(path);
+    w.magic(LINER_JOB_MAGIC);
+    w.u32(FORMAT_VERSION);
+    w.u32(static_cast<uint32_t>(holes.size()));
+    for (const LinerHole& h : holes) {
+        w.fixedString(h.id, 16);
+        w.u32(h.grade);
+        w.u32(h.family);
+        w.u32(h.plannedSide);
+        w.f64(h.required);
+        w.f64(h.jitter.x);
+        w.f64(h.jitter.y);
+        w.f64(h.jitter.angle);
+        w.u32(static_cast<uint32_t>(h.outline.q.size() / 2));
+        w.bytes(h.outline.q.data(), h.outline.q.size() * sizeof(int32_t));
+    }
+}
+
+std::vector<LinerHole> readLinerJobsFile(const std::string& path) {
+    BinReader r(path);
+    if (!r.ok() || !r.checkMagic(LINER_JOB_MAGIC))
+        throw std::runtime_error("bad liner jobs file: " + path);
+    uint32_t ver = r.u32();
+    if (ver != FORMAT_VERSION) throw std::runtime_error("unsupported liner jobs version");
+    uint32_t n = r.u32();
+    std::vector<LinerHole> holes(n);
+    for (uint32_t i = 0; i < n; ++i) {
+        LinerHole& h = holes[i];
+        h.index = i;
+        h.id = r.fixedString(16);
+        h.grade = r.u32();
+        h.family = r.u32();
+        h.plannedSide = r.u32();
+        h.required = r.f64();
+        h.jitter.x = r.f64();
+        h.jitter.y = r.f64();
+        h.jitter.angle = r.f64();
+        uint32_t npts = r.u32();
+        h.outline.role = ROLE_HOLE;
+        h.outline.label = "hole";
+        h.outline.q.resize(static_cast<size_t>(npts) * 2);
+        if (npts) r.bytes(h.outline.q.data(), h.outline.q.size() * sizeof(int32_t));
+    }
+    return holes;
+}
+
+LinerCorpus loadLinerCorpus(const std::string& dir) {
+    LinerCorpus corpus;
+    corpus.liners = readLinerFile(dataPath(dir, "liners.lnr"));
+    corpus.holes = readLinerJobsFile(dataPath(dir, "liner_jobs.ljb"));
+    return corpus;
+}
+
+void saveLinerCorpus(const std::string& dir, const LinerCorpus& corpus) {
+    writeLinerFile(dataPath(dir, "liners.lnr"), corpus.liners);
+    writeLinerJobsFile(dataPath(dir, "liner_jobs.ljb"), corpus.holes);
+}
+
 }  // namespace nest
