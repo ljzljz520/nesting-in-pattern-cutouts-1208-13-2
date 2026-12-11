@@ -23,3 +23,8 @@ __pycache__/
 *.log
 .env
 .env.*
+
+# RingNest generated deterministic corpus and verification outputs
+# (regenerated via `make data` and `bash scripts/acceptance.sh`)
+/data/
+/reports/
